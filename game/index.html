@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gobble Run — A Turkey's Great Thanksgiving Escape</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #1d130b; height: 100%; overflow: hidden; }
+  #wrap { display: flex; align-items: center; justify-content: center; height: 100vh; }
+  canvas { background: #f7c873; border: 4px solid #7a4a1f; border-radius: 12px; max-width: 98vw; max-height: 96vh; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="960" height="540"></canvas></div>
+<script>
+'use strict';
+// Gobble Run — a turkey escapes becoming Thanksgiving dinner.
+// Original game: code, art and sounds made for this entry. No assets loaded.
+// Controls: SPACE / Up jump, Left / Right move, Down drop fast, P pause, R restart.
+// The farmer gains on you whenever you stumble; corn pushes him back.
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = 960, H = 540, GROUND = 460;
+const params = new URLSearchParams(location.search);
+const SHOT = params.get('shot') || '';
+
+const STATE = { TITLE: 'title', PLAY: 'play', CAUGHT: 'caught', ESCAPED: 'escaped' };
+const ESCAPE_DIST = 1500;
+
+const game = {
+  state: STATE.TITLE,
+  score: 0,
+  distance: 0,
+  lives: 3,
+  speed: 4.2,
+  farmerGap: 90,      // px between farmer and turkey; 0 = caught
+  time: 0,
+  best: 0,
+  flash: 0,
+  shake: 0,
+};
+try { game.best = parseInt(localStorage.getItem('gobble-best') || '0', 10) || 0; } catch (e) {}
+
+const turkey = {
+  x: 150, y: GROUND, vy: 0, w: 64, h: 52,
+  grounded: true, runPhase: 0, invincible: 0,
+};
+const keys = {};
+let obstacles = [];   // {kind:'oven'|'knife'|'corn', x, y, w, h, passed, bob}
+let particles = [];
+let clouds = [];
+for (let i = 0; i < 6; i++) clouds.push({ x: Math.random() * W, y: 30 + Math.random() * 110, s: 0.6 + Math.random() * 0.9, v: 0.2 + Math.random() * 0.3 });
+let spawnTimer = 0;
+
+// ---- tiny synthesized sounds (WebAudio, no files) ----
+let audioCtx = null;
+function beep(freq, dur, type, vol) {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = type || 'square'; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol || 0.06, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + dur);
+  } catch (e) {}
+}
+const sfx = {
+  jump: () => beep(420, 0.12, 'square', 0.05),
+  corn: () => { beep(880, 0.08, 'sine', 0.06); setTimeout(() => beep(1320, 0.1, 'sine', 0.05), 60); },
+  hit: () => beep(140, 0.25, 'sawtooth', 0.08),
+  win: () => { [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => beep(f, 0.18, 'triangle', 0.07), i * 120)); },
+  lose: () => { [400, 300, 200, 140].forEach((f, i) => setTimeout(() => beep(f, 0.2, 'sawtooth', 0.06), i * 130)); },
+};
+
+function resetGame() {
+  game.state = STATE.PLAY;
+  game.score = 0; game.distance = 0; game.lives = 3;
+  game.speed = 4.2; game.farmerGap = 90; game.time = 0; game.flash = 0; game.shake = 0;
+  turkey.x = 150; turkey.y = GROUND; turkey.vy = 0; turkey.grounded = true; turkey.invincible = 0;
+  obstacles = []; particles = []; spawnTimer = 40;
+}
+
+function startGame() { if (audioCtx === null) beep(1, 0.01, 'sine', 0.001); resetGame(); }
+
+function spawnObstacle() {
+  const r = Math.random();
+  const x = W + 40;
+  if (r < 0.34) obstacles.push({ kind: 'oven', x, y: GROUND, w: 74, h: 86, passed: false });
+  else if (r < 0.62) obstacles.push({ kind: 'knife', x, y: GROUND, w: 56, h: 40, passed: false, bob: 0 });
+  else if (r < 0.86) obstacles.push({ kind: 'corn', x, y: GROUND - 70 - Math.random() * 70, w: 30, h: 34, passed: false });
+  else { // oven + corn arc above it
+    obstacles.push({ kind: 'oven', x, y: GROUND, w: 74, h: 86, passed: false });
+    obstacles.push({ kind: 'corn', x: x + 12, y: GROUND - 150, w: 30, h: 34, passed: false });
+  }
+}
+
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) particles.push({ x, y, vx: (Math.random() - 0.5) * 6, vy: -Math.random() * 5 - 1, life: 30 + Math.random() * 20, color, r: 2 + Math.random() * 4 });
+}
+
+function hitObstacle(ob) {
+  if (turkey.invincible > 0) return;
+  game.lives -= 1;
+  game.farmerGap = Math.max(0, game.farmerGap - 46);
+  turkey.invincible = 90;
+  game.flash = 12; game.shake = 10;
+  burst(turkey.x, turkey.y - 30, '#fff', 14);
+  burst(turkey.x, turkey.y - 30, '#8b5a2b', 10);
+  sfx.hit();
+  if (game.lives <= 0 || game.farmerGap <= 0) endGame(false);
+}
+
+function endGame(escaped) {
+  game.state = escaped ? STATE.ESCAPED : STATE.CAUGHT;
+  if (game.distance > game.best) {
+    game.best = Math.floor(game.distance);
+    try { localStorage.setItem('gobble-best', String(game.best)); } catch (e) {}
+  }
+  if (escaped) sfx.win(); else sfx.lose();
+}
+
+function update() {
+  game.time++;
+  if (game.flash > 0) game.flash--;
+  if (game.shake > 0) game.shake--;
+  if (turkey.invincible > 0) turkey.invincible--;
+  clouds.forEach(c => { c.x -= c.v; if (c.x < -120) { c.x = W + 60; c.y = 30 + Math.random() * 110; } });
+  if (game.state !== STATE.PLAY) return;
+
+  // speed ramps up with distance
+  game.speed = 4.2 + Math.min(3.2, game.distance / 420);
+  game.distance += game.speed * 0.22;
+  game.score += Math.floor(game.speed * 0.22);
+  turkey.runPhase += game.speed * 0.09;
+
+  // farmer slowly gains unless you are clean; collecting corn pushes him back
+  game.farmerGap = Math.max(0, game.farmerGap - 0.06);
+  if (game.farmerGap <= 0) { endGame(false); return; }
+
+  // gravity / jump
+  turkey.vy += 0.9;
+  turkey.y += turkey.vy;
+  if (turkey.y >= GROUND) { turkey.y = GROUND; turkey.vy = 0; turkey.grounded = true; }
+  if (keys['arrowleft'] || keys['a']) turkey.x = Math.max(60, turkey.x - 3);
+  if (keys['arrowright'] || keys['d']) turkey.x = Math.min(420, turkey.x + 3);
+
+  spawnTimer -= game.speed;
+  if (spawnTimer <= 0) { spawnObstacle(); spawnTimer = 95 + Math.random() * 90; }
+
+  const tBox = { x: turkey.x - 26, y: turkey.y - 52, w: 56, h: 52 };
+  for (let i = obstacles.length - 1; i >= 0; i--) {
+    const ob = obstacles[i];
+    ob.x -= game.speed + 1.2;
+    if (ob.kind === 'knife') ob.bob = Math.sin(game.time * 0.15 + i) * 6;
+    const oBox = { x: ob.x, y: ob.y - ob.h + (ob.bob || 0), w: ob.w, h: ob.h };
+    if (!ob.passed && ob.x + ob.w < turkey.x - 26) { ob.passed = true; if (ob.kind !== 'corn') game.score += 25; }
+    const overlap = tBox.x < oBox.x + oBox.w && tBox.x + tBox.w > oBox.x && tBox.y < oBox.y + oBox.h && tBox.y + tBox.h > oBox.y;
+    if (overlap) {
+      if (ob.kind === 'corn') {
+        game.score += 50; game.farmerGap = Math.min(140, game.farmerGap + 14);
+        burst(ob.x + 15, ob.y - 17, '#ffd23e', 8); sfx.corn();
+        obstacles.splice(i, 1); continue;
+      } else { hitObstacle(ob); obstacles.splice(i, 1); continue; }
+    }
+    if (ob.x < -120) obstacles.splice(i, 1);
+  }
+  particles.forEach(p => { p.x += p.vx; p.y += p.vy; p.vy += 0.25; p.life--; });
+  particles = particles.filter(p => p.life > 0);
+  if (game.distance >= ESCAPE_DIST) endGame(true);
+}
+
+function jump() {
+  if (game.state === STATE.PLAY && turkey.grounded) {
+    turkey.vy = -15.5; turkey.grounded = false; sfx.jump();
+  }
+}
+
+// ---------- drawing ----------
+function drawTurkey(x, y, phase, scared) {
+  ctx.save();
+  ctx.translate(x, y);
+  const legSwing = Math.sin(phase) * 8;
+  // legs
+  ctx.strokeStyle = '#e08a2e'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-8, -14); ctx.lineTo(-8 + legSwing, 0); ctx.moveTo(8, -14); ctx.lineTo(8 - legSwing, 0); ctx.stroke();
+  // tail fan
+  ctx.fillStyle = '#7a4a1f';
+  for (let i = -2; i <= 2; i++) {
+    ctx.save(); ctx.rotate(i * 0.35); ctx.beginPath(); ctx.ellipse(-26, -26, 7, 22, 0, 0, Math.PI * 2); ctx.fill(); ctx.restore();
+  }
+  ctx.fillStyle = '#a8642a';
+  for (let i = -2; i <= 2; i++) {
+    ctx.save(); ctx.rotate(i * 0.35); ctx.beginPath(); ctx.ellipse(-26, -26, 4, 17, 0, 0, Math.PI * 2); ctx.fill(); ctx.restore();
+  }
+  // body
+  ctx.fillStyle = '#8b5a2b'; ctx.beginPath(); ctx.ellipse(0, -28, 30, 24, 0, 0, Math.PI * 2); ctx.fill();
+  // wing
+  ctx.fillStyle = '#6f4520'; ctx.beginPath(); ctx.ellipse(-4, -26, 16, 11, -0.4, 0, Math.PI * 2); ctx.fill();
+  // head + neck
+  ctx.fillStyle = '#8b5a2b'; ctx.beginPath(); ctx.ellipse(24, -52, 12, 13, 0, 0, Math.PI * 2); ctx.fill();
+  // wattle + beak
+  ctx.fillStyle = '#d9382b'; ctx.beginPath(); ctx.ellipse(28, -42, 4, 8, 0.2, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#f2a007'; ctx.beginPath(); ctx.moveTo(34, -54); ctx.lineTo(46, -50); ctx.lineTo(34, -47); ctx.closePath(); ctx.fill();
+  // eye
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(27, -56, 4.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#111'; ctx.beginPath(); ctx.arc(28.5, -56, 2.2, 0, Math.PI * 2); ctx.fill();
+  if (scared) { ctx.fillStyle = '#fff'; ctx.font = 'bold 13px sans-serif'; ctx.fillText('!', 40, -66); }
+  ctx.restore();
+}
+
+function drawFarmer(x, y, phase) {
+  ctx.save(); ctx.translate(x, y);
+  const swing = Math.sin(phase * 1.4) * 7;
+  ctx.strokeStyle = '#3b2d20'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-6, -26); ctx.lineTo(-6 + swing, 0); ctx.moveTo(6, -26); ctx.lineTo(6 - swing, 0); ctx.stroke();
+  ctx.fillStyle = '#2f5d8a'; ctx.fillRect(-14, -52, 28, 28); // overalls
+  ctx.fillStyle = '#c94f32'; ctx.fillRect(-14, -52, 28, 12); // shirt
+  ctx.fillStyle = '#f0c08a'; ctx.beginPath(); ctx.arc(0, -62, 11, 0, Math.PI * 2); ctx.fill(); // head
+  ctx.fillStyle = '#7a4a1f'; ctx.beginPath(); ctx.ellipse(0, -70, 15, 6, 0, 0, Math.PI * 2); ctx.fill(); // hat brim
+  ctx.fillRect(-9, -82, 18, 10); // hat top
+  ctx.fillStyle = '#8b5a2b'; ctx.beginPath(); ctx.moveTo(10, -58); ctx.lineTo(26, -46); ctx.lineTo(22, -40); ctx.lineTo(8, -50); ctx.closePath(); ctx.fill(); // reaching arm
+  ctx.restore();
+}
+
+function drawOven(ob) {
+  ctx.save(); ctx.translate(ob.x, ob.y);
+  ctx.fillStyle = '#3d3d3d'; ctx.fillRect(0, -ob.h, ob.w, ob.h);
+  ctx.fillStyle = '#565656'; ctx.fillRect(4, -ob.h + 4, ob.w - 8, 22);
+  ctx.fillStyle = '#ff7b2e'; ctx.fillRect(8, -ob.h + 8, ob.w - 16, 14);
+  ctx.fillStyle = '#1c1c1c'; ctx.fillRect(8, -58, ob.w - 16, 44);
+  ctx.fillStyle = '#ff9d00';
+  ctx.beginPath(); ctx.moveTo(14, -18); ctx.quadraticCurveTo(20, -44, 30, -20); ctx.quadraticCurveTo(36, -44, 44, -20); ctx.quadraticCurveTo(52, -42, 60, -18); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#c9c9c9'; ctx.fillRect(ob.w / 2 - 3, -64, 6, 8);
+  ctx.restore();
+}
+
+function drawKnife(ob) {
+  ctx.save(); ctx.translate(ob.x, ob.y + (ob.bob || 0));
+  ctx.rotate(-0.5 + Math.sin(game.time * 0.1) * 0.08);
+  ctx.fillStyle = '#dfe6ea';
+  ctx.beginPath(); ctx.moveTo(0, -14); ctx.lineTo(44, -22); ctx.lineTo(50, -12); ctx.lineTo(6, -2); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#7a4a1f'; ctx.fillRect(-14, -16, 16, 12);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 10px sans-serif'; ctx.fillText('!', 52, -14);
+  ctx.restore();
+}
+
+function drawCorn(ob) {
+  ctx.save(); ctx.translate(ob.x + 15, ob.y - 17);
+  ctx.rotate(Math.sin(game.time * 0.08) * 0.15);
+  ctx.fillStyle = '#ffd23e'; ctx.beginPath(); ctx.ellipse(0, 0, 11, 15, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#e0a800';
+  for (let r = -1; r <= 1; r++) for (let c = -1; c <= 1; c++) { ctx.beginPath(); ctx.arc(c * 5, r * 7, 2, 0, Math.PI * 2); ctx.fill(); }
+  ctx.fillStyle = '#3f9e4d'; ctx.beginPath(); ctx.ellipse(0, 14, 10, 4, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawBackground() {
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#8ec9ee'); sky.addColorStop(0.6, '#f7c873'); sky.addColorStop(1, '#f2a65a');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#ffd94d'; ctx.beginPath(); ctx.arc(830, 80, 42, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#fff8e0'; ctx.beginPath(); ctx.arc(830, 80, 30, 0, Math.PI * 2); ctx.fill();
+  clouds.forEach(c => {
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    ctx.beginPath(); ctx.ellipse(c.x, c.y, 42 * c.s, 16 * c.s, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(c.x + 28 * c.s, c.y + 4, 30 * c.s, 12 * c.s, 0, 0, Math.PI * 2); ctx.fill();
+  });
+  // barn silhouette
+  ctx.fillStyle = '#a83c2a'; ctx.fillRect(700, 330, 150, 130);
+  ctx.fillStyle = '#7e2c1e'; ctx.beginPath(); ctx.moveTo(690, 332); ctx.lineTo(775, 280); ctx.lineTo(860, 332); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.fillRect(762, 380, 26, 40);
+  // fence
+  ctx.fillStyle = '#8a6b45';
+  for (let x = 0; x < W; x += 64) ctx.fillRect(x, 420, 8, 42);
+  ctx.fillRect(0, 428, W, 6); ctx.fillRect(0, 448, W, 6);
+  // ground
+  ctx.fillStyle = '#7cb342'; ctx.fillRect(0, GROUND, W, H - GROUND);
+  ctx.fillStyle = '#689f38'; ctx.fillRect(0, GROUND, W, 8);
+  ctx.fillStyle = '#5d8f34';
+  for (let x = 20; x < W; x += 90) { ctx.beginPath(); ctx.moveTo(x, GROUND + 34); ctx.lineTo(x + 6, GROUND + 14); ctx.lineTo(x + 12, GROUND + 34); ctx.fill(); }
+  // pumpkins
+  ctx.fillStyle = '#e8710a';
+  [120, 560, 890].forEach(x => { ctx.beginPath(); ctx.ellipse(x, GROUND + 52, 22, 16, 0, 0, Math.PI * 2); ctx.fill(); });
+  ctx.fillStyle = '#3f9e4d'; ctx.fillRect(118, GROUND + 30, 4, 10);
+}
+
+function drawHUD() {
+  ctx.fillStyle = 'rgba(29,19,11,0.72)';
+  ctx.fillRect(0, 0, W, 44);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 20px sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText('SCORE ' + game.score, 16, 30);
+  ctx.fillText('DIST ' + Math.floor(game.distance) + 'm / ' + ESCAPE_DIST + 'm', 240, 30);
+  ctx.fillStyle = '#ffd23e'; ctx.fillText('ESCAPE ' + Math.max(0, ESCAPE_DIST - Math.floor(game.distance)) + 'm TO GO', 520, 30);
+  ctx.fillStyle = '#ff5a5a'; ctx.font = 'bold 20px sans-serif'; ctx.textAlign = 'right';
+  ctx.fillText('♥'.repeat(Math.max(0, game.lives)) + '♡'.repeat(Math.max(0, 3 - game.lives)), W - 16, 30);
+  ctx.textAlign = 'left';
+  // farmer closeness bar
+  ctx.fillStyle = 'rgba(255,255,255,0.25)'; ctx.fillRect(16, 50, 180, 10);
+  ctx.fillStyle = game.farmerGap < 35 ? '#ff3b30' : '#ff9d00';
+  ctx.fillRect(16, 50, 180 * (game.farmerGap / 140), 10);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 12px sans-serif';
+  ctx.fillText('FARMER', 16, 72);
+}
+
+function drawTitle() {
+  drawBackground();
+  ctx.fillStyle = 'rgba(29,19,11,0.45)'; ctx.fillRect(0, 0, W, H);
+  drawTurkey(480, 400, game.time * 0.06, false);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 74px sans-serif';
+  ctx.fillText('GOBBLE RUN', W / 2, 150);
+  ctx.fillStyle = '#ffd23e'; ctx.font = 'bold 28px sans-serif';
+  ctx.fillText("A turkey's great Thanksgiving escape", W / 2, 196);
+  ctx.fillStyle = '#fff'; ctx.font = '20px sans-serif';
+  ctx.fillText('The farmer is coming. Dodge the oven and the carving knife.', W / 2, 240);
+  ctx.fillText('Grab corn, keep your distance, survive 1500m to escape!', W / 2, 270);
+  ctx.fillStyle = '#ffd23e'; ctx.font = 'bold 22px sans-serif';
+  ctx.fillText('SPACE / ↑ jump   •   ← → move   •   ↓ drop fast   •   P pause', W / 2, 320);
+  // start button
+  ctx.fillStyle = '#e8710a'; ctx.beginPath(); ctx.roundRect(W / 2 - 130, 350, 260, 58, 12); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 26px sans-serif';
+  ctx.fillText('▶  START THE RUN', W / 2, 388);
+  if (game.best > 0) { ctx.fillStyle = '#fff'; ctx.font = '18px sans-serif'; ctx.fillText('Best escape: ' + game.best + 'm', W / 2, 440); }
+  ctx.textAlign = 'left';
+}
+
+function drawEnd(escaped) {
+  drawBackground();
+  ctx.fillStyle = 'rgba(29,19,11,0.55)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  if (escaped) {
+    drawTurkey(480, 380, 0, false);
+    ctx.fillStyle = '#7ee787'; ctx.font = 'bold 64px sans-serif';
+    ctx.fillText('ESCAPED!', W / 2, 150);
+    ctx.fillStyle = '#fff'; ctx.font = '24px sans-serif';
+    ctx.fillText('You outran the farmer and Thanksgiving dinner. Free bird!', W / 2, 200);
+  } else {
+    drawFarmer(430, 400, 0); drawTurkey(540, 400, 0, true);
+    ctx.fillStyle = '#ff6b5e'; ctx.font = 'bold 64px sans-serif';
+    ctx.fillText('CAUGHT!', W / 2, 150);
+    ctx.fillStyle = '#fff'; ctx.font = '24px sans-serif';
+    ctx.fillText('The farmer got you... dinner is served. Gobble gobble.', W / 2, 200);
+  }
+  ctx.fillStyle = '#ffd23e'; ctx.font = 'bold 26px sans-serif';
+  ctx.fillText('Score ' + game.score + '   •   Distance ' + Math.floor(game.distance) + 'm', W / 2, 250);
+  ctx.fillStyle = '#fff'; ctx.font = '20px sans-serif';
+  ctx.fillText('Best escape: ' + game.best + 'm', W / 2, 284);
+  ctx.fillStyle = '#e8710a'; ctx.beginPath(); ctx.roundRect(W / 2 - 130, 320, 260, 58, 12); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 26px sans-serif';
+  ctx.fillText('↻  RUN AGAIN  (R)', W / 2, 358);
+  ctx.textAlign = 'left';
+}
+
+function drawPlay() {
+  drawBackground();
+  const sx = game.shake > 0 ? (Math.random() - 0.5) * game.shake : 0;
+  const sy = game.shake > 0 ? (Math.random() - 0.5) * game.shake : 0;
+  ctx.save(); ctx.translate(sx, sy);
+  // farmer behind the turkey
+  drawFarmer(Math.max(20, turkey.x - game.farmerGap), GROUND, game.time * 0.12);
+  obstacles.forEach(ob => {
+    if (ob.kind === 'oven') drawOven(ob);
+    else if (ob.kind === 'knife') drawKnife(ob);
+    else drawCorn(ob);
+  });
+  // turkey (blink while invincible)
+  if (!(turkey.invincible > 0 && Math.floor(game.time / 5) % 2 === 0)) drawTurkey(turkey.x, turkey.y, turkey.runPhase, game.farmerGap < 35);
+  particles.forEach(p => {
+    ctx.globalAlpha = Math.max(0, p.life / 40);
+    ctx.fillStyle = p.color; ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+  ctx.restore();
+  if (game.flash > 0) { ctx.fillStyle = 'rgba(255,60,40,' + (game.flash / 40) + ')'; ctx.fillRect(0, 0, W, H); }
+  drawHUD();
+  ctx.fillStyle = 'rgba(255,255,255,0.85)'; ctx.font = '14px sans-serif';
+  ctx.fillText('SPACE jump • ← → move • P pause', 16, H - 14);
+}
+
+function frame() {
+  update();
+  if (game.state === STATE.TITLE) drawTitle();
+  else if (game.state === STATE.PLAY) drawPlay();
+  else drawEnd(game.state === STATE.ESCAPED);
+  requestAnimationFrame(frame);
+}
+
+// ---------- input ----------
+window.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  keys[k] = true;
+  if ([' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) e.preventDefault();
+  if (k === ' ' || k === 'arrowup' || k === 'w') jump();
+  if (k === 'arrowdown' || k === 's') { turkey.vy = Math.max(turkey.vy, 8); }
+  if (k === 'enter') {
+    if (game.state === STATE.TITLE) startGame();
+    else if (game.state === STATE.CAUGHT || game.state === STATE.ESCAPED) startGame();
+  }
+  if (k === 'r' && (game.state === STATE.CAUGHT || game.state === STATE.ESCAPED)) startGame();
+  if (k === 'p' && game.state === STATE.PLAY) game.state = 'paused';
+  else if (k === 'p' && game.state === 'paused') game.state = STATE.PLAY;
+});
+window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+canvas.addEventListener('mousedown', e => {
+  const r = canvas.getBoundingClientRect();
+  const mx = (e.clientX - r.left) * (W / r.width), my = (e.clientY - r.top) * (H / r.height);
+  if (game.state === STATE.TITLE && mx > W / 2 - 130 && mx < W / 2 + 130 && my > 350 && my < 408) startGame();
+  else if ((game.state === STATE.CAUGHT || game.state === STATE.ESCAPED) && mx > W / 2 - 130 && mx < W / 2 + 130 && my > 320 && my < 378) startGame();
+  else if (game.state === STATE.PLAY) jump();
+});
+
+// ---------- screenshot hooks (deterministic states for the maker's screenshots) ----------
+if (SHOT === 'play') {
+  game.state = STATE.PLAY; game.score = 1250; game.distance = 620; game.lives = 2; game.farmerGap = 70;
+  obstacles = [
+    { kind: 'oven', x: 620, y: GROUND, w: 74, h: 86, passed: false },
+    { kind: 'knife', x: 790, y: GROUND, w: 56, h: 40, passed: false, bob: 0 },
+    { kind: 'corn', x: 480, y: GROUND - 120, w: 30, h: 34, passed: false },
+    { kind: 'corn', x: 540, y: GROUND - 150, w: 30, h: 34, passed: false },
+  ];
+  turkey.y = GROUND - 60; turkey.vy = 2; turkey.grounded = false;
+} else if (SHOT === 'end') {
+  game.state = STATE.CAUGHT; game.score = 980; game.distance = 410; game.lives = 0; game.best = 620;
+} else if (SHOT === 'win') {
+  game.state = STATE.ESCAPED; game.score = 3420; game.distance = 1500; game.lives = 2; game.best = 1500;
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
